@@ -130,7 +130,7 @@ public static class RaleOrchestrationTools
             CreateMasterPlanRequest(request),
             cancellationToken).ConfigureAwait(false);
 
-        return loop.ToDto();
+        return loop.ToDto(request.IncludeGoals);
     }
 
     /// <summary>Assigns the next ready task to a specific agent.</summary>
@@ -179,6 +179,7 @@ public static class RaleOrchestrationTools
     /// <param name="orchestrationEngineer">The orchestration service.</param>
     /// <param name="goalId">The goal identifier.</param>
     /// <param name="detail">Optional execution detail to record.</param>
+    /// <param name="executionId">The identifier returned by goal dispatch.</param>
     /// <param name="cancellationToken">A token that cancels the operation.</param>
     /// <returns>The updated goal, or <see langword="null"/> when it does not exist.</returns>
     [McpServerTool(Name = "rale_record_goal_heartbeat", Title = "Record RALE Goal Heartbeat", Destructive = false, Idempotent = false, OpenWorld = false)]
@@ -187,11 +188,12 @@ public static class RaleOrchestrationTools
         IOrchestrationEngineer orchestrationEngineer,
         [Description("Goal id receiving a heartbeat.")] Guid goalId,
         [Description("Execution detail, status, or provenance note.")] string? detail,
+        [Description("Execution identifier from claim or assignment, when one was returned.")] Guid? executionId,
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(orchestrationEngineer);
 
-        var goal = await orchestrationEngineer.RecordHeartbeatAsync(goalId, detail ?? "Agent heartbeat.", cancellationToken).ConfigureAwait(false);
+        var goal = await orchestrationEngineer.RecordHeartbeatAsync(goalId, detail ?? "Agent heartbeat.", executionId, cancellationToken).ConfigureAwait(false);
         return goal?.ToDto();
     }
 
@@ -200,6 +202,7 @@ public static class RaleOrchestrationTools
     /// <param name="goalId">The goal identifier.</param>
     /// <param name="reason">The audit reason for the split.</param>
     /// <param name="capacityLimit">An optional replacement prompt limit.</param>
+    /// <param name="executionId">The execution identifier of an active goal.</param>
     /// <param name="cancellationToken">A token that cancels the operation.</param>
     /// <returns>The replacement goals.</returns>
     [McpServerTool(Name = "rale_resplit_goal", Title = "Re-split RALE Goal", Destructive = false, Idempotent = false, OpenWorld = false)]
@@ -209,11 +212,12 @@ public static class RaleOrchestrationTools
         [Description("Goal id to re-split.")] Guid goalId,
         [Description("Reason recorded in the audit trail.")] string? reason,
         [Description("Optional replacement prompt limit. Uses assigned agent capacity when omitted.")] int? capacityLimit,
+        [Description("Execution identifier from claim or assignment, when splitting an active attempt.")] Guid? executionId,
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(orchestrationEngineer);
 
-        var goals = await orchestrationEngineer.ResplitGoalAsync(goalId, reason ?? "capacity mismatch", capacityLimit, cancellationToken).ConfigureAwait(false);
+        var goals = await orchestrationEngineer.ResplitGoalAsync(goalId, reason ?? "capacity mismatch", capacityLimit, executionId, cancellationToken).ConfigureAwait(false);
         var goalDtos = new GoalDto[goals.Count];
         for (var index = 0; index < goals.Count; index++)
         {
@@ -228,6 +232,7 @@ public static class RaleOrchestrationTools
     /// <returns>The normalized master-plan request.</returns>
     private static MasterPlanRequest CreateMasterPlanRequest(CreateMasterPlanToolRequest request) => new()
     {
+        Sections = request.Sections ?? [],
         PrimaryObjective = request.PrimaryObjective,
         AgentIds = request.AgentIds,
         TokenLimit = request.TokenLimit,

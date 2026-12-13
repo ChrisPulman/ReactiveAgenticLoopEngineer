@@ -8,7 +8,7 @@
 
 Reactive Agentic Loop Engineer (RALE) is a production-oriented C# Model Context Protocol server for decomposing large prompts into persisted, goal-bounded work loops that an agent can pause, resume, audit, and drive to completion.
 
-The server uses .NET 10, `ModelContextProtocol` 2.1.0, `ReactiveUI.Primitives`, EF Core SQLite, and TUnit on Microsoft.Testing.Platform.
+The server targets .NET 10 and uses `ModelContextProtocol`, `ReactiveUI.Primitives`, EF Core SQLite, and TUnit on Microsoft.Testing.Platform.
 
 ## Quick Install
 
@@ -38,14 +38,14 @@ Click to install in your preferred environment:
 
 RALE persists orchestration state and exposes the lifecycle primitives used by an agent-side orchestrator. It does not currently run a hosted autonomous scheduler, expire heartbeats, retry failed work by itself, or execute arbitrary agent tools in the background. Retry limits, deadlines, constraints, and required artifacts remain visible in the persisted contract so the orchestrating agent can enforce them. RALE governance is auditable dispatch policy; it does not replace MCP host authentication, operating-system permissions, or user approval.
 
-## Required Companion MCP Servers for Codex
+## Companion MCP Servers
 
-A Codex autonomous workflow must configure these companion MCP servers alongside RALE:
+Configure both companion servers alongside RALE in an MCP host that can start one-shot sub-agents:
 
 - `CP.ReactiveMemory.Mcp.Server` is the durable memory layer. Search it before planning, then store compact decisions and verified outcomes so later sessions, projects, chats, and resumed tasks can reuse them.
 - `CP.Reactive.Multi.Agent.MCP.Server` owns durable multi-agent sessions, specialist selection, named sub-agent lifecycle, checkpoints, results, heartbeats, and recovery policy.
 
-These are required companion MCP servers, not RALE in-process library references. Each package is an independently hosted .NET tool/MCP server. RALE remains the durable goal-loop and audit authority; Codex coordinates the three servers and retains responsibility for user authorization and tool safety.
+Each package runs as its own MCP server. RALE owns SQLite goal and audit state. One host-side orchestrator coordinates planning, model selection, worker shutdown, and authorized tool use. The same workflow applies to OpenAI Codex, Anthropic Claude Code, and GitHub Copilot. Use the host's model catalog and sub-agent controls. [Codex MCP](https://developers.openai.com/codex/mcp) · [Claude Code MCP](https://code.claude.com/docs/en/mcp) · [GitHub Copilot MCP](https://code.visualstudio.com/docs/agent-customization/mcp-servers)
 
 ## Repository Layout
 
@@ -98,12 +98,18 @@ skills/RALE/SKILL.md
 | `rale_approve_goal` | Approve or reject a goal blocked by a human approval gate. |
 | `rale_record_goal_heartbeat` | Persist execution heartbeat/provenance for long-running agent loops. |
 | `rale_resplit_goal` | Replace a capacity-mismatched goal with smaller dependency-preserving subtasks. |
+| `rale_checkpoint_goal` | Attach a ReactiveMemory drawer reference to the active attempt. |
+| `rale_pause_loop` / `rale_resume_loop` | Stop or restart dispatch for a whole loop while retaining checkpoints. |
+| `rale_fail_goal` | Report failure and optionally dispatch a fresh attempt within the retry limit. |
+| `rale_list_loop_events` / `rale_list_goal_results` | Read paginated audit history and verified results. |
 
-### Autonomous Codex Workflow
+### Orchestrator workflow
 
-Search Reactive Memory first and resume an existing RALE loop when one exists. For a simple loop, inspect it and claim one ready goal before executing it. For a master plan, create or resume the corresponding Reactive Multi-Agent session, register the required agents, create the plan, and let each executor use `rale_assign_next_task`; do not mix assigned-task dispatch with `rale_claim_next_goal`.
-
-After each unit of work, persist a checkpoint or result, verify the required evidence, complete or pause the RALE goal, and inspect persisted state again. Continue this bounded loop until all required goals are terminal. Send heartbeats during long operations, re-split a goal when capacity is insufficient, and complete only verified work with concise artifact and test metadata. `tokenLimit` is a character ceiling, not a token budget, and RALE never overrides user approval or tool-permission requirements.
+1. Recall relevant ReactiveMemory drawers, including any existing RALE loop and Reactive Multi-Agent session IDs. Register host-accessible worker profiles with their actual task types, tool scopes, and usable input capacities after reserving context for tools, memory, and output. Profiles can represent any provider or model available to the host.
+2. Have the orchestrator identify self-contained sections and subsections with concrete deliverables. Submit them as `sections` to `rale_create_master_plan` with unique `key`, `objective`, optional `taskType`, and predecessor keys in `dependsOn`. Sections can run in parallel when independent. Oversized sections form a serial chain of bounded fragments. `tokenLimit` and the registered capacity are expressed as character ceilings. Use `includeGoals: false` on create/get and `pageSize` and `afterSequence` with `rale_list_goals` to inspect large plans in pages.
+3. For a master plan, the orchestrator calls `rale_assign_next_task` and starts one fresh sub-agent for the returned goal. Map the registered profile to an available host model, provide only the goal's prompt and relevant handoffs, and use the `executionId` to correlate the worker with the attempt. Use `rale_claim_next_goal` for a simple loop. Record the provider, model, worker session, and useful progress with `rale_record_goal_heartbeat`.
+4. Have the worker return its result, then close that worker. Verify the deliverable, write a compact ReactiveMemory handoff, and call `rale_complete_goal` with its reference in the result metadata and the dispatched `executionId` when present. For failed attempts use `rale_fail_goal` after shutdown. The next dispatch creates a fresh attempt.
+5. To pause, first save the active goal's compact progress in ReactiveMemory and attach the drawer with `rale_checkpoint_goal`. Stop the worker, then pause the goal or loop in RALE. On resume, retrieve the saved drawer and relevant prerequisite results before dispatching a new worker. Use `rale_list_loop_events` and `rale_list_goal_results` for audit and recovery. For an abandoned attempt, confirm the old worker has stopped before requeuing it.
 
 Prefer local execution for local coordination. For example, an interval-based wait should use a bounded local timer or process monitor that reports progress and wakes the orchestrator for the next state inspection; it should not allocate an AI agent merely to sleep. Use sub-agents only for meaningful independent work and always close them after completion or failure.
 
@@ -143,6 +149,26 @@ Then configure your MCP client:
   "command": "reactive-agentic-loop-engineer-mcp-server"
 }
 ```
+
+### Install the RALE skill
+
+The NuGet package includes `skills/RALE/SKILL.md` in the tool payload. On the first server launch, including launches through `dnx`, RALE installs it for local hosts with existing configuration directories. An existing skill copy is preserved.
+
+To install the skill before opening a new session, run the installed tool with the host name:
+
+```powershell
+reactive-agentic-loop-engineer-mcp-server --install-skill codex
+```
+
+Use `claude` for Claude Code or `copilot` for GitHub Copilot CLI. Add `--force` to replace the installed RALE skill with the copy bundled in your current package. Start a new host session so it can discover the skill.
+
+| Host | Default personal skill file | Configuration override |
+| --- | --- | --- |
+| Codex | `~/.agents/skills/rale/SKILL.md` | `$CODEX_HOME/skills/rale/SKILL.md` |
+| Claude Code | `~/.claude/skills/rale/SKILL.md` | `$CLAUDE_CONFIG_DIR/skills/rale/SKILL.md` |
+| GitHub Copilot CLI | `~/.copilot/skills/rale/SKILL.md` | `$COPILOT_HOME/skills/rale/SKILL.md` |
+
+MCP clients with resource support can also read the bundled skill at `rale://skills/rale/SKILL.md`.
 
 ### Install via `dnx`
 
@@ -217,5 +243,5 @@ For a major release, CI derives the new major from the computed package version 
 - Register agents before creating a master plan. RALE requests live capacity from `GET /agents/{id}/capacity?taskProfile=...` when an endpoint is configured, then falls back to fresh cached capacity or the registered profile.
 - Use `rale_create_master_plan` for multi-agent work. It stores policy violations on each generated goal and blocks assignment until `rale_approve_goal` clears human approval gates.
 - Use `rale_record_goal_heartbeat` for long-running agent loops and `rale_resplit_goal` when an agent reports capacity mismatch. Re-splitting is bounded by each goal's iteration limit.
-- For Codex-driven autonomous work, use RALE as the persisted execution record, Reactive Memory for cross-session recall, and Reactive Multi-Agent for durable sub-agent orchestration. Inspect and claim or assign each ready goal before work, send heartbeats during long operations, and complete it only with verified output and concise artifact metadata.
+- For host-driven work, use RALE as the execution record, ReactiveMemory for cross-session recall, and Reactive Multi-Agent for durable sub-agent orchestration. An assigned execution needs its dispatch identifier on heartbeat, checkpoint, failure, and completion calls.
 - Pause a goal before an intentional stop and resume from persisted state later. Heartbeats are liveness evidence, not automatic recovery; the agent-side orchestrator decides when policy permits retry, re-splitting, reassignment, or escalation.

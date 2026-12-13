@@ -48,5 +48,9 @@ public enum LoopEventType
     /// <summary>A goal was split into replacement goals.</summary>
     GoalResplit = 19,
     /// <summary>A policy violation was recorded.</summary>
-    PolicyViolation = 20
+    PolicyViolation = 20,
+    /// <summary>A failed attempt released its slot and queued a retry.</summary>
+    GoalRetryQueued = 21,
+    /// <summary>A durable goal checkpoint was recorded.</summary>
+    GoalCheckpointed = 22
 }

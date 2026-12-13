@@ -73,6 +73,12 @@ public sealed class Goal
     /// <summary>Gets or sets when the executor most recently reported progress.</summary>
     public DateTimeOffset? LastHeartbeatAt { get; set; }
 
+    /// <summary>Gets or sets the identifier of the most recent execution attempt.</summary>
+    public Guid? ExecutionId { get; set; }
+
+    /// <summary>Gets or sets the durable memory reference for resuming this goal.</summary>
+    public string? CheckpointReference { get; set; }
+
     /// <summary>Gets or sets the lifecycle status.</summary>
     public GoalStatus Status { get; set; } = GoalStatus.Pending;
 

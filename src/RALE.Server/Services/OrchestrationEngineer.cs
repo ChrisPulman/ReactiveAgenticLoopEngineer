@@ -179,24 +179,13 @@ public sealed partial class OrchestrationEngineer(
             throw new ArgumentOutOfRangeException(nameof(request), request.TokenLimit, "Token limit must be greater than zero.");
         }
 
-        await using var context = await contextFactory.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
-        var agents = new List<Agent>(request.AgentIds.Count);
-        var requestedAgentIds = new HashSet<Guid>();
-        foreach (var agentId in request.AgentIds)
-        {
-            if (!requestedAgentIds.Add(agentId))
-            {
-                continue;
-            }
+        var sections = OrderPlanSections(request.Sections);
 
-            var agent = await context.Agents
-                .FirstOrDefaultAsync(existing => existing.Id == agentId, cancellationToken)
-                .ConfigureAwait(false);
-            if (agent is not null)
-            {
-                agents.Add(agent);
-            }
-        }
+        await using var context = await contextFactory.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
+        var requestedAgentIds = new HashSet<Guid>(request.AgentIds);
+        var agents = await context.Agents.AsNoTracking()
+            .Where(agent => requestedAgentIds.Contains(agent.Id))
+            .ToListAsync(cancellationToken).ConfigureAwait(false);
 
         agents.Sort(static (left, right) =>
         {
@@ -204,22 +193,17 @@ public sealed partial class OrchestrationEngineer(
             return loadComparison != 0 ? loadComparison : string.CompareOrdinal(left.Name, right.Name);
         });
 
-        if (agents.Count != request.AgentIds.Count)
+        if (agents.Count != requestedAgentIds.Count)
         {
             throw new InvalidOperationException("One or more requested agents were not found.");
         }
 
-        var capacities = new List<(Agent Agent, AgentCapacity Capacity, List<string> Violations)>(agents.Count);
-        foreach (var agent in agents)
-        {
-            var capacity = await DiscoverCapacityAsync(agent.Id, request.TaskType, cancellationToken).ConfigureAwait(false);
-            capacities.Add((agent, capacity, EvaluatePolicy(agent, request)));
-        }
-
         var loop = CreatePlanLoop(request, timeProvider);
-        var goals = BuildCapacityFitGoals(loop, request, capacities);
+        var goals = sections.Count == 0
+            ? BuildCapacityFitGoals(loop, request, await DiscoverCandidatesAsync(request, agents, cancellationToken).ConfigureAwait(false), false)
+            : await BuildSectionGoalsAsync(loop, request, sections, agents, cancellationToken).ConfigureAwait(false);
         loop.Goals.AddRange(goals);
-        AddPlanEvents(loop, goals, capacities.Count);
+        AddPlanEvents(loop, goals, agents.Count);
         _ = await context.Loops.AddAsync(loop, cancellationToken).ConfigureAwait(false);
         await context.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
         return loop;
@@ -229,6 +213,7 @@ public sealed partial class OrchestrationEngineer(
     public async Task<Goal?> AssignNextGoalAsync(Guid loopId, Guid agentId, CancellationToken cancellationToken = default)
     {
         await using var context = await contextFactory.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
+        await using var transaction = await context.Database.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
         var agent = await context.Agents.FirstOrDefaultAsync(existing => existing.Id == agentId, cancellationToken).ConfigureAwait(false);
         if (agent is null) return null;
 
@@ -238,53 +223,37 @@ public sealed partial class OrchestrationEngineer(
 
         if (runningCount >= Math.Max(1, agent.MaxConcurrentGoals)) return null;
 
-        var goals = await context.Goals
-            .Include(goal => goal.Loop)
-            .Where(goal => goal.LoopId == loopId
-                && goal.Status == GoalStatus.Pending
-                && (goal.AssignedAgentId == null || goal.AssignedAgentId == agentId))
-            .OrderByDescending(goal => goal.Priority)
-            .ThenBy(goal => goal.Sequence)
-            .ToArrayAsync(cancellationToken)
-            .ConfigureAwait(false);
-
-        foreach (var goal in goals)
+        var goal = await GoalDispatch.FindReadyAsync(context, loopId, agentId, cancellationToken).ConfigureAwait(false);
+        if (goal is null)
         {
-            if (goal.Loop.Status != LoopStatus.Running
-                || goal.PolicyState != PolicyAllowed
-                || (goal.ApprovalRequired && goal.ApprovalState != ApprovalApproved)
-                || !await DependenciesCompleteAsync(context, goal, cancellationToken).ConfigureAwait(false))
-            {
-                continue;
-            }
-
-            goal.AssignedAgentId ??= agent.Id;
-            goal.Status = GoalStatus.InProgress;
-            goal.StartedAt = timeProvider.GetUtcNow();
-            goal.Version++;
-            agent.AssignedGoalId = goal.Id;
-            agent.CurrentLoad = runningCount + 1;
-            agent.Version++;
-            _ = await context.LoopEvents.AddAsync(
-                new LoopEvent { LoopId = goal.LoopId, GoalId = goal.Id, Type = LoopEventType.GoalAssigned, Detail = $"Goal {goal.Sequence} assigned to agent {agent.Name}." },
-                cancellationToken).ConfigureAwait(false);
-
-            try
-            {
-                await context.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
-                return await context.Goals
-                    .AsNoTracking()
-                    .FirstOrDefaultAsync(existing => existing.Id == goal.Id, cancellationToken)
-                    .ConfigureAwait(false);
-            }
-            catch (DbUpdateConcurrencyException)
-            {
-                AssignmentRaceLost(logger, agentId, goal.Id);
-                return null;
-            }
+            return null;
         }
 
-        return null;
+        goal.AssignedAgentId ??= agent.Id;
+        goal.Status = GoalStatus.InProgress;
+        goal.ExecutionId = Guid.NewGuid();
+        goal.StartedAt = timeProvider.GetUtcNow();
+        goal.LastHeartbeatAt = goal.StartedAt;
+        goal.Version++;
+        agent.AssignedGoalId = goal.Id;
+        agent.CurrentLoad = runningCount + 1;
+        agent.Version++;
+        var detail = $"Goal {goal.Sequence} assigned to agent {agent.Name} for execution {goal.ExecutionId}.";
+        _ = await context.LoopEvents.AddAsync(
+            new LoopEvent { LoopId = goal.LoopId, GoalId = goal.Id, Type = LoopEventType.GoalAssigned, Detail = detail },
+            cancellationToken).ConfigureAwait(false);
+
+        try
+        {
+            await context.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+            await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+            return goal;
+        }
+        catch (DbUpdateConcurrencyException)
+        {
+            AssignmentRaceLost(logger, agentId, goal.Id);
+            return null;
+        }
     }
 
     /// <inheritdoc />
@@ -317,11 +286,15 @@ public sealed partial class OrchestrationEngineer(
     }
 
     /// <inheritdoc />
-    public async Task<Goal?> RecordHeartbeatAsync(Guid goalId, string detail, CancellationToken cancellationToken = default)
+    public Task<Goal?> RecordHeartbeatAsync(Guid goalId, string detail, CancellationToken cancellationToken = default) => RecordHeartbeatAsync(goalId, detail, null, cancellationToken);
+
+    /// <inheritdoc />
+    public async Task<Goal?> RecordHeartbeatAsync(Guid goalId, string detail, Guid? executionId, CancellationToken cancellationToken)
     {
         await using var context = await contextFactory.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
+        await using var transaction = await context.Database.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
         var goal = await context.Goals.FirstOrDefaultAsync(existing => existing.Id == goalId, cancellationToken).ConfigureAwait(false);
-        if (goal is null)
+        if (goal is null || goal.Status != GoalStatus.InProgress || !GoalDispatch.OwnsExecution(goal, executionId))
         {
             return null;
         }
@@ -333,26 +306,34 @@ public sealed partial class OrchestrationEngineer(
             cancellationToken).ConfigureAwait(false);
 
         await context.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
         return goal;
     }
 
     /// <inheritdoc />
-    public async Task<IReadOnlyList<Goal>> ResplitGoalAsync(Guid goalId, string reason, int? capacityLimit = null, CancellationToken cancellationToken = default)
+    public Task<IReadOnlyList<Goal>> ResplitGoalAsync(Guid goalId, string reason, int? capacityLimit = null, CancellationToken cancellationToken = default) =>
+        ResplitGoalAsync(goalId, reason, capacityLimit, null, cancellationToken);
+
+    /// <inheritdoc />
+    public async Task<IReadOnlyList<Goal>> ResplitGoalAsync(Guid goalId, string reason, int? capacityLimit, Guid? executionId, CancellationToken cancellationToken)
     {
         await using var context = await contextFactory.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
+        await using var transaction = await context.Database.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
         var goal = await context.Goals
             .Include(existing => existing.Loop)
             .FirstOrDefaultAsync(existing => existing.Id == goalId, cancellationToken)
             .ConfigureAwait(false);
 
-        if (goal is null)
+        if (goal is null || !CanResplit(goal, executionId))
         {
             return [];
         }
 
         goal.IterationCount++;
+        await GoalDispatch.ReleaseAsync(context, goal, cancellationToken).ConfigureAwait(false);
         if (await PauseAtIterationLimitAsync(context, goal, reason, cancellationToken).ConfigureAwait(false))
         {
+            await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
             return [];
         }
 
@@ -363,6 +344,7 @@ public sealed partial class OrchestrationEngineer(
             goal.Status = GoalStatus.Pending;
             goal.Version++;
             await context.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+            await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
             return [goal];
         }
 
@@ -383,8 +365,18 @@ public sealed partial class OrchestrationEngineer(
         await AddResplitEventsAsync(context, goal, reason, replacements, cancellationToken).ConfigureAwait(false);
 
         await context.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
         return replacements;
     }
+
+    /// <summary>Checks whether an unfinished goal can be split by the caller.</summary>
+    /// <param name="goal">The goal to inspect.</param>
+    /// <param name="executionId">The optional execution identifier supplied by the caller.</param>
+    /// <returns>Whether the goal can be split.</returns>
+    private static bool CanResplit(Goal goal, Guid? executionId) =>
+        goal.Loop.Status is not (LoopStatus.Complete or LoopStatus.Failed)
+        && goal.Status is not (GoalStatus.Complete or GoalStatus.Failed or GoalStatus.Skipped)
+        && (goal.Status == GoalStatus.InProgress ? GoalDispatch.OwnsExecution(goal, executionId) : !executionId.HasValue);
 
     /// <summary>Pauses re-splitting when a goal has exceeded its iteration limit.</summary>
     /// <param name="context">The persistence context.</param>
@@ -432,10 +424,11 @@ public sealed partial class OrchestrationEngineer(
             {
                 LoopId = goal.LoopId,
                 Sequence = maxSequence + index + 1,
-                Description = $"Replacement {index + 1} for goal {goal.Sequence}: {draft.Prompt}",
+                Description = $"Replacement {index + 1} for goal {goal.Sequence}: {CreatePreview(draft.Prompt)}",
                 Prompt = draft.Prompt,
                 DependsOnJson = index == 0 ? goal.DependsOnJson : Serialize(new[] { replacements[index - 1].Id }),
                 AssignedAgentId = goal.AssignedAgentId,
+                CheckpointReference = index == 0 ? goal.CheckpointReference : null,
                 TaskType = goal.TaskType,
                 Priority = goal.Priority,
                 Deadline = goal.Deadline,
@@ -443,6 +436,7 @@ public sealed partial class OrchestrationEngineer(
                 ApprovalRequired = goal.ApprovalRequired,
                 ApprovalState = goal.ApprovalState,
                 IterationLimit = goal.IterationLimit,
+                IterationCount = goal.IterationCount,
                 RetryLimit = goal.RetryLimit,
                 PolicyState = goal.PolicyState,
                 PolicyViolationsJson = goal.PolicyViolationsJson
@@ -549,30 +543,29 @@ public sealed partial class OrchestrationEngineer(
     /// <param name="loop">The new loop.</param>
     /// <param name="request">The planning request.</param>
     /// <param name="capacities">The available agent capacities.</param>
+    /// <param name="preserveWhitespace">Whether to retain formatting in explicitly planned sections.</param>
     /// <returns>The capacity-bounded goals.</returns>
     private static List<Goal> BuildCapacityFitGoals(
         Loop loop,
         MasterPlanRequest request,
-        List<(Agent Agent, AgentCapacity Capacity, List<string> Violations)> capacities)
+        List<(Agent Agent, AgentCapacity Capacity, List<string> Violations)> capacities,
+        bool preserveWhitespace)
     {
-        var matches = NonWhitespace().Matches(request.PrimaryObjective.Trim());
-        var words = new List<string>(matches.Count);
-        for (var matchIndex = 0; matchIndex < matches.Count; matchIndex++)
-        {
-            words.Add(matches[matchIndex].Value);
-        }
+        var objective = request.PrimaryObjective.Trim();
+        var words = preserveWhitespace ? [] : SplitWords(objective);
 
         var goals = new List<Goal>();
         var wordIndex = 0;
+        var offset = 0;
         Guid? previousGoalId = null;
         var sequence = 1;
         var isSerial = NormalizePattern(request.ExecutionPattern) == "serial";
 
-        while (wordIndex < words.Count)
+        while (preserveWhitespace ? offset < objective.Length : wordIndex < words.Count)
         {
             var candidate = capacities[(sequence - 1) % capacities.Count];
             var promptLimit = Math.Max(1, Math.Min(request.TokenLimit, candidate.Capacity.Capacity));
-            var prompt = TakePrompt(words, ref wordIndex, promptLimit);
+            var prompt = preserveWhitespace ? TakeSectionPrompt(objective, ref offset, promptLimit) : TakePrompt(words, ref wordIndex, promptLimit);
             var approvalRequired = request.ApprovalRequired || candidate.Violations.Count > 0;
             var policyState = candidate.Violations.Count == 0 ? PolicyAllowed : PolicyReviewRequired;
             var approvalState = approvalRequired ? ApprovalRequired : ApprovalNotRequired;
@@ -604,6 +597,21 @@ public sealed partial class OrchestrationEngineer(
         return goals;
     }
 
+    /// <summary>Extracts words for legacy whitespace-normalized plans.</summary>
+    /// <param name="objective">The plan objective.</param>
+    /// <returns>The words in their original order.</returns>
+    private static List<string> SplitWords(string objective)
+    {
+        var matches = NonWhitespace().Matches(objective);
+        var words = new List<string>(matches.Count);
+        for (var index = 0; index < matches.Count; index++)
+        {
+            words.Add(matches[index].Value);
+        }
+
+        return words;
+    }
+
     /// <summary>Evaluates whether an agent satisfies request policy constraints.</summary>
     /// <param name="agent">The agent to evaluate.</param>
     /// <param name="request">The planning request.</param>
@@ -633,27 +641,6 @@ public sealed partial class OrchestrationEngineer(
         }
 
         return violations;
-    }
-
-    /// <summary>Determines whether all stored dependencies of a goal have completed.</summary>
-    /// <param name="context">The persistence context.</param>
-    /// <param name="goal">The goal to inspect.</param>
-    /// <param name="cancellationToken">The cancellation token.</param>
-    /// <returns><see langword="true"/> when all dependencies are complete.</returns>
-    private static async Task<bool> DependenciesCompleteAsync(RALEContext context, Goal goal, CancellationToken cancellationToken)
-    {
-        var dependencies = ParseDependencies(goal.DependsOnJson);
-        if (dependencies.Length == 0)
-        {
-            return true;
-        }
-
-        var completedCount = await context.Goals
-            .AsNoTracking()
-            .CountAsync(existing => dependencies.Contains(existing.Id) && existing.Status == GoalStatus.Complete, cancellationToken)
-            .ConfigureAwait(false);
-
-        return completedCount == dependencies.Length;
     }
 
     /// <summary>Finds goals that reference a particular predecessor.</summary>
@@ -703,7 +690,7 @@ public sealed partial class OrchestrationEngineer(
     {
         if (capacityLimit is > 0)
         {
-            return capacityLimit.Value;
+            return Math.Min(goal.Loop.TokenLimit, capacityLimit.Value);
         }
 
         if (!goal.AssignedAgentId.HasValue)

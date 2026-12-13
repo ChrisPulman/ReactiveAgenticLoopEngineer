@@ -19,6 +19,9 @@ public sealed class MigrationTests
     /// <summary>Identifies the multi-agent orchestration migration.</summary>
     private const string MultiAgentOrchestrationMigration = "20260616150000_MultiAgentOrchestration";
 
+    /// <summary>Identifies the execution checkpoint migration.</summary>
+    private const string GoalExecutionCheckpointMigration = "20261213150000_GoalExecutionCheckpoint";
+
     /// <summary>Identifies the goal-to-agent foreign key column.</summary>
     private const string AssignedAgentIdColumn = "AssignedAgentId";
 
@@ -35,7 +38,7 @@ public sealed class MigrationTests
         }
 
         var applied = await database.GetAppliedMigrationsAsync();
-        _ = await Assert.That(applied).IsEquivalentTo([InitialCreateMigration, MultiAgentOrchestrationMigration]);
+        _ = await Assert.That(applied).IsEquivalentTo([InitialCreateMigration, MultiAgentOrchestrationMigration, GoalExecutionCheckpointMigration]);
         _ = await Assert.That(await database.CountMigrationLocksAsync()).IsEqualTo(0L);
     }
 
@@ -53,7 +56,7 @@ public sealed class MigrationTests
 
         await using (var context = database.CreateContext())
         {
-            _ = await Assert.That(await context.Database.GetPendingMigrationsAsync()).IsEquivalentTo([MultiAgentOrchestrationMigration]);
+            _ = await Assert.That(await context.Database.GetPendingMigrationsAsync()).IsEquivalentTo([MultiAgentOrchestrationMigration, GoalExecutionCheckpointMigration]);
             await context.Database.MigrateAsync();
             _ = await Assert.That(await context.Database.GetPendingMigrationsAsync()).IsEmpty();
         }

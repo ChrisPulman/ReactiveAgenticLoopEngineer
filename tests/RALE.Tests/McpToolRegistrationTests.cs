@@ -6,6 +6,7 @@ using Microsoft.Extensions.DependencyInjection;
 using ModelContextProtocol.Protocol;
 using ModelContextProtocol.Server;
 using RALE.Server;
+using RALE.Server.Skills;
 
 namespace RALE.Tests;
 
@@ -17,19 +18,25 @@ public sealed class McpToolRegistrationTests
     [
         "rale_approve_goal",
         "rale_assign_next_task",
+        "rale_checkpoint_goal",
         "rale_claim_next_goal",
         "rale_complete_goal",
         "rale_create_loop",
         "rale_create_master_plan",
         "rale_discover_agent_capacity",
+        "rale_fail_goal",
         "rale_get_loop",
         "rale_list_agents",
+        "rale_list_goal_results",
         "rale_list_goals",
+        "rale_list_loop_events",
         "rale_pause_goal",
+        "rale_pause_loop",
         "rale_record_goal_heartbeat",
         "rale_register_agent",
         "rale_resplit_goal",
         "rale_resume_goal",
+        "rale_resume_loop",
     ];
 
     /// <summary>Ensures all public RALE tools are registered in the MCP service provider.</summary>
@@ -62,6 +69,21 @@ public sealed class McpToolRegistrationTests
 
         await Assert.That(root.GetProperty("version").GetString()).IsEqualTo("1.0.2");
         await Assert.That(package.GetProperty("version").GetString()).IsEqualTo("1.0.2");
+    }
+
+    /// <summary>Checks that the MCP resource serves the same skill distributed with the repository.</summary>
+    /// <returns>A task representing the asynchronous test operation.</returns>
+    [Test]
+    public async Task Mcp_skill_resource_is_registered_and_matches_the_repository_skill()
+    {
+        var services = new ServiceCollection();
+        _ = services.AddRaleMcpServer(new Implementation { Name = "rale-skill-test", Version = "0.0.0" });
+        await using var provider = services.BuildServiceProvider();
+        var resource = provider.GetRequiredService<McpServerResource>();
+        var source = Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "skills", "RALE", "SKILL.md");
+
+        await Assert.That(resource.ProtocolResource?.Uri).IsEqualTo(RaleSkillResource.Uri);
+        await Assert.That(await RaleSkillResource.ReadSkill(CancellationToken.None)).IsEqualTo(await File.ReadAllTextAsync(source));
     }
 
     /// <summary>Gets the protocol name registered for an MCP tool.</summary>

@@ -11,12 +11,16 @@ namespace RALE.Server.Tools;
 
 /// <summary>Provides MCP tools for creating, inspecting, and progressing RALE loops.</summary>
 [McpServerToolType]
-public static class RaleLoopTools
+public static partial class RaleLoopTools
 {
+    /// <summary>The maximum number of goals allowed in a requested page.</summary>
+    private const int MaximumPageSize = 100;
+
     /// <summary>Creates a persisted loop and its initial ordered goals.</summary>
     /// <param name="loopEngineer">The loop-engineering service.</param>
     /// <param name="primaryPrompt">The primary objective to decompose.</param>
     /// <param name="tokenLimit">The maximum prompt length permitted for goals.</param>
+    /// <param name="includeGoals">Whether to include the goals in the result.</param>
     /// <param name="cancellationToken">A token that cancels the operation.</param>
     /// <returns>The created loop.</returns>
     [McpServerTool(Name = "rale_create_loop", Title = "Create RALE Loop", Destructive = false, OpenWorld = false)]
@@ -25,6 +29,7 @@ public static class RaleLoopTools
         ILoopEngineer loopEngineer,
         [Description("Primary objective to decompose into goal prompts.")] string primaryPrompt,
         [Description("Maximum character length allowed for each emitted goal prompt.")] int tokenLimit,
+        [Description("Set to false for large loops to return a summary.")] bool? includeGoals,
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(loopEngineer);
@@ -40,12 +45,13 @@ public static class RaleLoopTools
         }
 
         var loop = await loopEngineer.CreateLoop(primaryPrompt, tokenLimit, cancellationToken).ConfigureAwait(false);
-        return loop.ToDto();
+        return loop.ToDto(includeGoals is not false);
     }
 
     /// <summary>Gets an existing loop with its ordered goals.</summary>
     /// <param name="loopEngineer">The loop-engineering service.</param>
     /// <param name="loopId">The loop identifier.</param>
+    /// <param name="includeGoals">Whether to include the goals in the result.</param>
     /// <param name="cancellationToken">A token that cancels the operation.</param>
     /// <returns>The requested loop.</returns>
     [McpServerTool(Name = "rale_get_loop", Title = "Get RALE Loop", ReadOnly = true, Destructive = false, OpenWorld = false)]
@@ -53,11 +59,12 @@ public static class RaleLoopTools
     public static async Task<LoopDto> GetLoop(
         ILoopEngineer loopEngineer,
         [Description("Loop id to fetch.")] Guid loopId,
+        [Description("Set to false to inspect the loop without loading its goals.")] bool? includeGoals,
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(loopEngineer);
 
-        var loop = await loopEngineer.GetLoopAsync(loopId, cancellationToken).ConfigureAwait(false)
+        var loop = await loopEngineer.GetLoopAsync(loopId, includeGoals is not false, cancellationToken).ConfigureAwait(false)
             ?? throw new McpException($"Loop '{loopId}' was not found.");
 
         return loop.ToDto();
@@ -66,18 +73,27 @@ public static class RaleLoopTools
     /// <summary>Lists the goals in a loop.</summary>
     /// <param name="loopEngineer">The loop-engineering service.</param>
     /// <param name="loopId">The loop identifier.</param>
+    /// <param name="afterSequence">The sequence of the last goal already read.</param>
+    /// <param name="pageSize">The optional number of goals per page.</param>
     /// <param name="cancellationToken">A token that cancels the operation.</param>
     /// <returns>The loop's goals in execution order.</returns>
     [McpServerTool(Name = "rale_list_goals", Title = "List RALE Goals", ReadOnly = true, Destructive = false, OpenWorld = false)]
-    [Description("Lists all goals for a loop in execution order.")]
+    [Description("Lists goals in sequence order. Use pageSize with afterSequence for large loops.")]
     public static async Task<IReadOnlyList<GoalDto>> ListGoals(
         ILoopEngineer loopEngineer,
         [Description("Loop id whose goals should be listed.")] Guid loopId,
+        [Description("Sequence of the last goal from the previous page.")] int? afterSequence,
+        [Description("Maximum goals to return, between 1 and 100.")] int? pageSize,
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(loopEngineer);
 
-        var goals = await loopEngineer.ListGoalsAsync(loopId, cancellationToken).ConfigureAwait(false);
+        if (afterSequence is < 0 || pageSize is < 1 or > MaximumPageSize)
+        {
+            throw new McpException("afterSequence must be nonnegative and pageSize must be between 1 and 100.");
+        }
+
+        var goals = await loopEngineer.ListGoalsAsync(loopId, afterSequence ?? 0, pageSize, cancellationToken).ConfigureAwait(false);
         var goalDtos = new GoalDto[goals.Count];
         for (var index = 0; index < goals.Count; index++)
         {
@@ -110,6 +126,7 @@ public static class RaleLoopTools
     /// <param name="goalId">The goal identifier.</param>
     /// <param name="output">The executor output.</param>
     /// <param name="metadata">Optional JSON metadata for the output.</param>
+    /// <param name="executionId">The execution identifier returned by dispatch.</param>
     /// <param name="cancellationToken">A token that cancels the operation.</param>
     /// <returns>The persisted goal result.</returns>
     [McpServerTool(Name = "rale_complete_goal", Title = "Complete RALE Goal", Destructive = false, Idempotent = true, OpenWorld = false)]
@@ -119,6 +136,7 @@ public static class RaleLoopTools
         [Description("Goal id to complete.")] Guid goalId,
         [Description("Agent output to persist for the goal.")] string output,
         [Description("Optional JSON metadata for the result.")] string? metadata,
+        [Description("Execution identifier from claim or assignment, when one was returned.")] Guid? executionId,
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(loopEngineer);
@@ -128,7 +146,7 @@ public static class RaleLoopTools
             throw new McpException("output is required.");
         }
 
-        var result = await loopEngineer.CompleteGoalAsync(goalId, output, metadata, cancellationToken).ConfigureAwait(false);
+        var result = await loopEngineer.CompleteGoalAsync(goalId, output, metadata, executionId, cancellationToken).ConfigureAwait(false);
         return result.ToDto();
     }
 

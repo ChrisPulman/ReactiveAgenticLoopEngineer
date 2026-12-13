@@ -46,7 +46,12 @@ public static class RaleDtoExtensions
     {
         /// <summary>Maps a loop to its transport representation.</summary>
         /// <returns>The mapped loop transport object.</returns>
-        public LoopDto ToDto() => MapLoop(loop);
+        public LoopDto ToDto() => MapLoop(loop, true);
+
+        /// <summary>Maps a loop with optional goal details.</summary>
+        /// <param name="includeGoals">Whether to include the goal collection.</param>
+        /// <returns>The mapped loop transport object.</returns>
+        public LoopDto ToDto(bool includeGoals) => MapLoop(loop, includeGoals);
     }
 
     /// <summary>Provides mappings for agent-capacity observations.</summary>
@@ -61,25 +66,10 @@ public static class RaleDtoExtensions
     /// <summary>Builds an ordered transport representation for a loop.</summary>
     /// <param name="loop">The loop to map.</param>
     /// <returns>The mapped loop.</returns>
-    private static LoopDto MapLoop(Loop loop)
+    /// <param name="includeGoals">Whether to include the goal collection.</param>
+    private static LoopDto MapLoop(Loop loop, bool includeGoals)
     {
         ArgumentNullException.ThrowIfNull(loop);
-
-        var orderedGoals = new Goal[loop.Goals.Count];
-        var goalIndex = 0;
-        foreach (var goal in loop.Goals)
-        {
-            orderedGoals[goalIndex] = goal;
-            goalIndex++;
-        }
-
-        Array.Sort(orderedGoals, static (left, right) => left.Sequence.CompareTo(right.Sequence));
-
-        var goals = new GoalDto[orderedGoals.Length];
-        for (var index = 0; index < orderedGoals.Length; index++)
-        {
-            goals[index] = MapGoal(orderedGoals[index]);
-        }
 
         return new(
             loop.Id,
@@ -92,7 +82,24 @@ public static class RaleDtoExtensions
             ParseStrings(loop.RequiredArtifactsJson),
             loop.Priority,
             loop.Deadline,
-            goals);
+            includeGoals ? MapGoals(loop.Goals) : []);
+    }
+
+    /// <summary>Maps the goals in execution order.</summary>
+    /// <param name="source">The goals to map.</param>
+    /// <returns>The ordered goal details.</returns>
+    private static GoalDto[] MapGoals(List<Goal> source)
+    {
+        var ordered = source.ToArray();
+        Array.Sort(ordered, static (left, right) => left.Sequence.CompareTo(right.Sequence));
+
+        var goals = new GoalDto[ordered.Length];
+        for (var index = 0; index < ordered.Length; index++)
+        {
+            goals[index] = MapGoal(ordered[index]);
+        }
+
+        return goals;
     }
 
     /// <summary>Builds a transport representation for a goal.</summary>
@@ -125,7 +132,9 @@ public static class RaleDtoExtensions
             goal.Status.ToString(),
             goal.StartedAt,
             goal.CompletedAt,
-            goal.LastHeartbeatAt);
+            goal.LastHeartbeatAt,
+            goal.ExecutionId,
+            goal.CheckpointReference);
     }
 
     /// <summary>Builds a transport representation for a goal result.</summary>

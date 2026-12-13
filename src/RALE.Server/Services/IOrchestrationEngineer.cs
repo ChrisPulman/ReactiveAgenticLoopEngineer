@@ -55,6 +55,14 @@ public interface IOrchestrationEngineer
     /// <returns>The updated goal, or <see langword="null"/> when it does not exist.</returns>
     Task<Goal?> RecordHeartbeatAsync(Guid goalId, string detail, CancellationToken cancellationToken);
 
+    /// <summary>Records a heartbeat for the active execution attempt.</summary>
+    /// <param name="goalId">The active goal identifier.</param>
+    /// <param name="detail">Progress or worker provenance for the audit history.</param>
+    /// <param name="executionId">The execution identifier returned by dispatch.</param>
+    /// <param name="cancellationToken">A token that cancels the operation.</param>
+    /// <returns>The active goal when the execution identifier matches.</returns>
+    Task<Goal?> RecordHeartbeatAsync(Guid goalId, string detail, Guid? executionId, CancellationToken cancellationToken);
+
     /// <summary>Resplits a goal to fit the available execution capacity.</summary>
     /// <param name="goalId">The goal identifier.</param>
     /// <param name="reason">The reason for resplitting.</param>
@@ -62,4 +70,13 @@ public interface IOrchestrationEngineer
     /// <param name="cancellationToken">The cancellation token.</param>
     /// <returns>The replacement goals.</returns>
     Task<IReadOnlyList<Goal>> ResplitGoalAsync(Guid goalId, string reason, int? capacityLimit, CancellationToken cancellationToken);
+
+    /// <summary>Resplits a goal, checking attempt ownership when a worker is active.</summary>
+    /// <param name="goalId">The goal to replace.</param>
+    /// <param name="reason">The reason for splitting the goal.</param>
+    /// <param name="capacityLimit">The optional new prompt ceiling.</param>
+    /// <param name="executionId">The identifier returned by active goal dispatch.</param>
+    /// <param name="cancellationToken">A token that cancels the operation.</param>
+    /// <returns>The replacement goals.</returns>
+    Task<IReadOnlyList<Goal>> ResplitGoalAsync(Guid goalId, string reason, int? capacityLimit, Guid? executionId, CancellationToken cancellationToken);
 }

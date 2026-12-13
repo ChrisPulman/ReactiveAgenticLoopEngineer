@@ -9,6 +9,14 @@ namespace RALE.Server.Tools;
 /// <summary>Defines a governed master plan supplied to the RALE orchestrator.</summary>
 public sealed class CreateMasterPlanToolRequest
 {
+    /// <summary>Gets optional semantic sections and their explicit dependencies.</summary>
+    [Description("Optional semantic sections with unique keys, objectives, task types and predecessor section keys.")]
+    public RALE.Server.Services.MasterPlanSection[] Sections { get; init; } = [];
+
+    /// <summary>Gets whether to include every goal in the create response.</summary>
+    [Description("Set to false for large plans and inspect goal pages separately.")]
+    public bool IncludeGoals { get; init; } = true;
+
     /// <summary>Gets the primary objective to decompose.</summary>
     [Description("Master plan or primary objective to decompose.")]
     public required string PrimaryObjective { get; init; }
