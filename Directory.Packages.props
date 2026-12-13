@@ -4,7 +4,7 @@
     <CentralPackageTransitivePinningEnabled>true</CentralPackageTransitivePinningEnabled>
     <CentralPackageVersionOverrideEnabled>false</CentralPackageVersionOverrideEnabled>
     <RoslynAnalyserVersion>5.6.1</RoslynAnalyserVersion>
-    <BclVersion>10.0.16</BclVersion>
+    <BclVersion>11.0.1</BclVersion>
   </PropertyGroup>
 
   <ItemGroup>
