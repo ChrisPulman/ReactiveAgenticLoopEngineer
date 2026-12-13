@@ -3,25 +3,28 @@
     <ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally>
     <CentralPackageTransitivePinningEnabled>true</CentralPackageTransitivePinningEnabled>
     <CentralPackageVersionOverrideEnabled>false</CentralPackageVersionOverrideEnabled>
+    <RoslynAnalyserVersion>5.6.1</RoslynAnalyserVersion>
+    <BclVersion>10.0.16</BclVersion>
   </PropertyGroup>
 
   <ItemGroup>
     <PackageVersion Include="CP.Nuke.BuildTools" Version="3.0.2" />
-    <PackageVersion Include="Microsoft.EntityFrameworkCore.Design" Version="10.0.12" />
-    <PackageVersion Include="Microsoft.EntityFrameworkCore.Sqlite" Version="10.0.12" />
-    <PackageVersion Include="Microsoft.Extensions.Hosting" Version="10.0.12" />
-    <PackageVersion Include="Microsoft.Extensions.Http" Version="10.0.12" />
-    <PackageVersion Include="Microsoft.Extensions.Logging.Console" Version="10.0.12" />
+    <PackageVersion Include="Microsoft.EntityFrameworkCore.Design" Version="$(BclVersion)" />
+    <PackageVersion Include="Microsoft.EntityFrameworkCore.Sqlite" Version="$(BclVersion)" />
+    <PackageVersion Include="Microsoft.Extensions.Hosting" Version="$(BclVersion)" />
+    <PackageVersion Include="Microsoft.Extensions.Http" Version="$(BclVersion)" />
+    <PackageVersion Include="Microsoft.Extensions.Logging.Console" Version="$(BclVersion)" />
     <PackageVersion Include="Microsoft.Testing.Extensions.CodeCoverage" Version="18.12.0" />
     <PackageVersion Include="MinVer" Version="8.0.0" />
-    <PackageVersion Include="ModelContextProtocol" Version="2.2.0" />
+    <PackageVersion Include="ModelContextProtocol" Version="2.4.1" />
     <PackageVersion Include="Nuke.Common" Version="10.1.0" />
-    <PackageVersion Include="PerformanceSharp.Analyzers" Version="5.1.2" />
-    <PackageVersion Include="ReactiveUI.Primitives" Version="9.0.0" />
-    <PackageVersion Include="SecuritySharp.Analyzers" Version="5.1.2" />
+    <PackageVersion Include="PerformanceSharp.Analyzers" Version="$(RoslynAnalyserVersion)" />
+    <PackageVersion Include="ReactiveUI.Primitives" Version="11.1.0" />
+    <PackageVersion Include="SecuritySharp.Analyzers" Version="$(RoslynAnalyserVersion)" />
     <PackageVersion Include="SQLitePCLRaw.lib.e_sqlite3" Version="3.53.3" />
-    <PackageVersion Include="StyleSharp.Analyzers" Version="5.1.2" />
-    <PackageVersion Include="System.Security.Cryptography.Xml" Version="10.0.12" />
-    <PackageVersion Include="TUnit" Version="1.72.16" />
+    <PackageVersion Include="StyleSharp.Analyzers" Version="$(RoslynAnalyserVersion)" />
+    <PackageVersion Include="System.Security.Cryptography.Pkcs" Version="$(BclVersion)" />
+    <PackageVersion Include="System.Security.Cryptography.Xml" Version="$(BclVersion)" />
+    <PackageVersion Include="TUnit" Version="1.92.1" />
   </ItemGroup>
 </Project>
