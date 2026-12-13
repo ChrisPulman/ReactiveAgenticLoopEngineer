@@ -10,6 +10,7 @@ using Microsoft.Extensions.Logging;
 using ModelContextProtocol.Protocol;
 using RALE.Server.Data;
 using RALE.Server.Services;
+using RALE.Server.Skills;
 using RALE.Server.Tools;
 
 namespace RALE.Server;
@@ -93,8 +94,20 @@ public static class RaleMcpServerHostExtensions
         /// <param name="serverInfo">The protocol metadata to publish.</param>
         /// <returns>The configured MCP server builder.</returns>
         public IMcpServerBuilder AddRaleMcpServer(Implementation serverInfo) => services
-            .AddMcpServer(options => options.ServerInfo = serverInfo)
+            .AddMcpServer(options =>
+            {
+                options.ServerInfo = serverInfo;
+                options.ServerInstructions = $"""
+                    Read the bundled RALE skill at {RaleSkillResource.Uri} for the complete workflow.
+                    Use one host-side orchestrator for each RALE loop. Retrieve compact context from ReactiveMemory before planning or resuming.
+                    For multi-agent work, submit self-contained sections to rale_create_master_plan and dispatch with rale_assign_next_task.
+                    Start one fresh worker per assigned goal and close it after its result or failure. Send the executionId on all worker updates.
+                    Save checkpoint context in ReactiveMemory, attach its reference with rale_checkpoint_goal, and stop the worker before pausing.
+                    Use bounded goal and audit pages for large plans. Resume from the persisted checkpoint in a fresh worker.
+                    """;
+            })
             .WithStdioServerTransport()
-            .WithTools([typeof(RaleLoopTools), typeof(RaleOrchestrationTools)]);
+            .WithResources([typeof(RaleSkillResource)])
+            .WithTools([typeof(RaleLoopTools), typeof(RaleOrchestrationTools), typeof(RaleAuditTools)]);
     }
 }

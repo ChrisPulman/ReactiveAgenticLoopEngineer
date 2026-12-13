@@ -47,6 +47,7 @@ public sealed class Build : NukeBuild
         "images/rale-package-icon.png",
         "README.md",
         "skills/RALE/SKILL.md",
+        "tools/net10.0/any/skills/RALE/SKILL.md",
     ];
 
     /// <summary>Shared JSON formatting for the staged MCP manifest.</summary>

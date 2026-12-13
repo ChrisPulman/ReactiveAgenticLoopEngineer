@@ -107,69 +107,23 @@ public sealed partial class LoopEngineer(
     }
 
     /// <inheritdoc />
-    public async Task UpdateWithResult(GoalResult result, CancellationToken cancellationToken = default)
-    {
-        ArgumentNullException.ThrowIfNull(result);
-        if (result.GoalId == Guid.Empty)
-        {
-            throw new ArgumentException("Goal result must include a goal id.", nameof(result));
-        }
-
-        await using var context = await contextFactory.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
-        var goal = await context.Goals
-            .Include(existing => existing.Loop)
-            .FirstOrDefaultAsync(existing => existing.Id == result.GoalId, cancellationToken)
-            .ConfigureAwait(false)
-            ?? throw new InvalidOperationException($"Goal '{result.GoalId}' was not found.");
-
-        if (goal.Status == GoalStatus.Complete)
-        {
-            return;
-        }
-
-        result.Id = result.Id == Guid.Empty ? Guid.NewGuid() : result.Id;
-        result.CompletedAt = result.CompletedAt == default ? timeProvider.GetUtcNow() : result.CompletedAt;
-        result.Metadata = string.IsNullOrWhiteSpace(result.Metadata) ? "{}" : result.Metadata;
-
-        _ = await context.GoalResults.AddAsync(result, cancellationToken).ConfigureAwait(false);
-        goal.Status = GoalStatus.Complete;
-        goal.CompletedAt = result.CompletedAt;
-        goal.Version++;
-
-        if (goal.AssignedAgentId.HasValue)
-        {
-            var agent = await context.Agents
-                .FirstOrDefaultAsync(existing => existing.Id == goal.AssignedAgentId.Value, cancellationToken)
-                .ConfigureAwait(false);
-            if (agent is not null)
-            {
-                agent.CurrentLoad = Math.Max(0, agent.CurrentLoad - 1);
-                if (agent.AssignedGoalId == goal.Id)
-                {
-                    agent.AssignedGoalId = null;
-                }
-
-                agent.Version++;
-            }
-        }
-
-        _ = await context.LoopEvents.AddAsync(
-            new LoopEvent { LoopId = goal.LoopId, GoalId = goal.Id, Type = LoopEventType.GoalCompleted, Detail = $"Goal {goal.Sequence} completed." },
-            cancellationToken).ConfigureAwait(false);
-
-        await ReduceLoopStatusAsync(context, goal.LoopId, cancellationToken).ConfigureAwait(false);
-        await context.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
-
-        await EmitReadyGoalsAsync(goal.LoopId, cancellationToken).ConfigureAwait(false);
-    }
+    public async Task UpdateWithResult(GoalResult result, CancellationToken cancellationToken = default) =>
+        _ = await PersistResultAsync(result, null, cancellationToken).ConfigureAwait(false);
 
     /// <inheritdoc />
-    public async Task<Loop?> GetLoopAsync(Guid loopId, CancellationToken cancellationToken = default)
+    public Task<Loop?> GetLoopAsync(Guid loopId, CancellationToken cancellationToken = default) => GetLoopAsync(loopId, true, cancellationToken);
+
+    /// <inheritdoc />
+    public async Task<Loop?> GetLoopAsync(Guid loopId, bool includeGoals, CancellationToken cancellationToken)
     {
         await using var context = await contextFactory.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
-        var loop = await context.Loops
-            .AsNoTracking()
-            .Include(static loop => loop.Goals)
+        var query = context.Loops.AsNoTracking();
+        if (includeGoals)
+        {
+            query = query.Include(static loop => loop.Goals);
+        }
+
+        var loop = await query
             .FirstOrDefaultAsync(loop => loop.Id == loopId, cancellationToken)
             .ConfigureAwait(false);
 
@@ -178,29 +132,33 @@ public sealed partial class LoopEngineer(
     }
 
     /// <inheritdoc />
-    public async Task<IReadOnlyList<Goal>> ListGoalsAsync(Guid loopId, CancellationToken cancellationToken = default)
+    public Task<IReadOnlyList<Goal>> ListGoalsAsync(Guid loopId, CancellationToken cancellationToken = default) => ListGoalsAsync(loopId, 0, null, cancellationToken);
+
+    /// <inheritdoc />
+    public async Task<IReadOnlyList<Goal>> ListGoalsAsync(Guid loopId, int afterSequence, int? pageSize, CancellationToken cancellationToken)
     {
         await using var context = await contextFactory.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
-        return await context.Goals
+        IQueryable<Goal> query = context.Goals
             .AsNoTracking()
-            .Where(goal => goal.LoopId == loopId)
-            .OrderBy(goal => goal.Sequence)
-            .ToArrayAsync(cancellationToken)
-            .ConfigureAwait(false);
+            .Where(goal => goal.LoopId == loopId && goal.Sequence > afterSequence)
+            .OrderBy(goal => goal.Sequence);
+        if (pageSize is { } take)
+        {
+            query = query.Take(take);
+        }
+
+        return await query.ToArrayAsync(cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc />
     public async Task<Goal?> ClaimNextGoalAsync(Guid loopId, CancellationToken cancellationToken = default)
     {
-        foreach (var goal in await ListReadyGoalsAsync(loopId, cancellationToken).ConfigureAwait(false))
+        await using var context = await contextFactory.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
+        while (await GoalDispatch.FindReadyAsync(context, loopId, null, cancellationToken).ConfigureAwait(false) is { } goal)
         {
-            if (await TryClaimGoalAsync(goal.Id, cancellationToken).ConfigureAwait(false))
+            if (await ClaimGoalAsync(goal.Id, cancellationToken).ConfigureAwait(false) is { } claimed)
             {
-                await using var context = await contextFactory.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
-                return await context.Goals
-                    .AsNoTracking()
-                    .FirstOrDefaultAsync(existing => existing.Id == goal.Id, cancellationToken)
-                    .ConfigureAwait(false);
+                return claimed;
             }
         }
 
@@ -208,26 +166,37 @@ public sealed partial class LoopEngineer(
     }
 
     /// <inheritdoc />
-    public async Task<bool> TryClaimGoalAsync(Guid goalId, CancellationToken cancellationToken = default)
+    public async Task<bool> TryClaimGoalAsync(Guid goalId, CancellationToken cancellationToken = default) =>
+        await ClaimGoalAsync(goalId, cancellationToken).ConfigureAwait(false) is not null;
+
+    /// <inheritdoc />
+    public async Task<Goal?> ClaimGoalAsync(Guid goalId, CancellationToken cancellationToken = default)
     {
         await using var context = await contextFactory.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
+        await using var transaction = await context.Database.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
         var goal = await context.Goals
             .Include(existing => existing.Loop)
             .FirstOrDefaultAsync(existing => existing.Id == goalId, cancellationToken)
             .ConfigureAwait(false);
 
-        if (goal is null || goal.Status != GoalStatus.Pending || goal.Loop.Status != LoopStatus.Running)
+        if (goal is null || goal.AssignedAgentId.HasValue || !GoalDispatch.IsEligible(goal) || goal.Loop.Status != LoopStatus.Running)
         {
-            return false;
+            return null;
         }
 
         if (!await DependenciesCompleteAsync(context, goal, cancellationToken).ConfigureAwait(false))
         {
-            return false;
+            return null;
         }
 
         goal.Status = GoalStatus.InProgress;
+        if (goal.StartedAt.HasValue)
+        {
+            goal.ExecutionId = Guid.NewGuid();
+        }
+
         goal.StartedAt = timeProvider.GetUtcNow();
+        goal.LastHeartbeatAt = goal.StartedAt;
         goal.Version++;
 
         _ = await context.LoopEvents.AddAsync(
@@ -237,12 +206,13 @@ public sealed partial class LoopEngineer(
         try
         {
             await context.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
-            return true;
+            await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+            return goal;
         }
         catch (DbUpdateConcurrencyException)
         {
             GoalClaimLost(logger, goalId);
-            return false;
+            return null;
         }
     }
 
@@ -250,12 +220,14 @@ public sealed partial class LoopEngineer(
     public async Task<Goal?> PauseGoalAsync(Guid goalId, CancellationToken cancellationToken = default)
     {
         await using var context = await contextFactory.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
+        await using var transaction = await context.Database.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
         var goal = await context.Goals.FirstOrDefaultAsync(existing => existing.Id == goalId, cancellationToken).ConfigureAwait(false);
-        if (goal is null || goal.Status is GoalStatus.Complete or GoalStatus.Failed or GoalStatus.Skipped)
+        if (goal is null || goal.Status is not (GoalStatus.InProgress or GoalStatus.Pending))
         {
             return goal;
         }
 
+        await GoalDispatch.ReleaseAsync(context, goal, cancellationToken).ConfigureAwait(false);
         goal.Status = GoalStatus.Paused;
         goal.Version++;
         _ = await context.LoopEvents.AddAsync(
@@ -263,6 +235,7 @@ public sealed partial class LoopEngineer(
             cancellationToken).ConfigureAwait(false);
 
         await context.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
         return goal;
     }
 
@@ -283,12 +256,6 @@ public sealed partial class LoopEngineer(
         goal.Status = GoalStatus.Pending;
         goal.Version++;
 
-        if (goal.Loop.Status == LoopStatus.Paused)
-        {
-            goal.Loop.Status = LoopStatus.Running;
-            goal.Loop.Version++;
-        }
-
         _ = await context.LoopEvents.AddAsync(
             new LoopEvent { LoopId = goal.LoopId, GoalId = goal.Id, Type = LoopEventType.GoalResumed, Detail = $"Goal {goal.Sequence} resumed." },
             cancellationToken).ConfigureAwait(false);
@@ -299,40 +266,66 @@ public sealed partial class LoopEngineer(
     }
 
     /// <inheritdoc />
-    public async Task<GoalResult> CompleteGoalAsync(Guid goalId, string output, string? metadata = null, CancellationToken cancellationToken = default)
+    public Task<GoalResult> CompleteGoalAsync(Guid goalId, string output, string? metadata = null, CancellationToken cancellationToken = default) =>
+        CompleteGoalAsync(goalId, output, metadata, null, cancellationToken);
+
+    /// <inheritdoc />
+    public Task<GoalResult> CompleteGoalAsync(Guid goalId, string output, string? metadata, Guid? executionId, CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(output);
 
         var result = new GoalResult { GoalId = goalId, Output = output.Trim(), Metadata = string.IsNullOrWhiteSpace(metadata) ? "{}" : metadata.Trim(), CompletedAt = timeProvider.GetUtcNow() };
 
-        await UpdateWithResult(result, cancellationToken).ConfigureAwait(false);
-        return result;
+        return PersistResultAsync(result, executionId, cancellationToken);
     }
 
     /// <inheritdoc />
-    public async Task<Goal?> FailGoalAsync(Guid goalId, string reason, CancellationToken cancellationToken = default)
+    public Task<Goal?> FailGoalAsync(Guid goalId, string reason, CancellationToken cancellationToken = default) =>
+        FailGoalAsync(goalId, reason, null, false, cancellationToken);
+
+    /// <inheritdoc />
+    public async Task<Goal?> FailGoalAsync(Guid goalId, string reason, Guid? executionId, bool retry, CancellationToken cancellationToken = default)
     {
         await using var context = await contextFactory.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
+        await using var transaction = await context.Database.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
         var goal = await context.Goals
             .Include(existing => existing.Loop)
             .FirstOrDefaultAsync(existing => existing.Id == goalId, cancellationToken)
             .ConfigureAwait(false);
 
-        if (goal is null || goal.Status == GoalStatus.Complete)
+        if (goal is null || goal.Status != GoalStatus.InProgress || !GoalDispatch.OwnsExecution(goal, executionId))
         {
-            return goal;
+            return null;
         }
 
-        goal.Status = GoalStatus.Failed;
+        await GoalDispatch.ReleaseAsync(context, goal, cancellationToken).ConfigureAwait(false);
+        var willRetry = retry && goal.RetryCount < goal.RetryLimit;
+        goal.Status = willRetry ? GoalStatus.Pending : GoalStatus.Failed;
         goal.Version++;
-        goal.Loop.Status = LoopStatus.Failed;
-        goal.Loop.Version++;
+        if (willRetry)
+        {
+            goal.RetryCount++;
+        }
+        else
+        {
+            goal.Loop.Status = LoopStatus.Failed;
+            goal.Loop.Version++;
+            await InterruptActiveGoalsAsync(context, goal.LoopId, GoalStatus.Paused, cancellationToken).ConfigureAwait(false);
+        }
 
+        var eventType = willRetry ? LoopEventType.GoalRetryQueued : LoopEventType.GoalFailed;
+        var detail = string.IsNullOrWhiteSpace(reason) ? "Goal failed." : reason.Trim();
         _ = await context.LoopEvents.AddAsync(
-            new LoopEvent { LoopId = goal.LoopId, GoalId = goal.Id, Type = LoopEventType.GoalFailed, Detail = string.IsNullOrWhiteSpace(reason) ? "Goal failed." : reason.Trim() },
+            new LoopEvent { LoopId = goal.LoopId, GoalId = goal.Id, Type = eventType, Detail = detail },
             cancellationToken).ConfigureAwait(false);
 
         await context.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+        if (willRetry)
+        {
+            await EmitReadyGoalsAsync(goal.LoopId, cancellationToken).ConfigureAwait(false);
+        }
+
         return goal;
     }
 
@@ -389,26 +382,14 @@ public sealed partial class LoopEngineer(
 
     /// <summary>Marks a loop complete when every goal has completed.</summary>
     /// <param name="context">The persistence context.</param>
-    /// <param name="loopId">The loop identifier.</param>
+    /// <param name="loop">The active loop.</param>
     /// <param name="cancellationToken">The cancellation token.</param>
     /// <returns>A task representing the status reduction operation.</returns>
-    private static async Task ReduceLoopStatusAsync(RALEContext context, Guid loopId, CancellationToken cancellationToken)
+    private static async Task ReduceLoopStatusAsync(RALEContext context, Loop loop, CancellationToken cancellationToken)
     {
-        var goals = await context.Goals
-            .Where(goal => goal.LoopId == loopId)
-            .ToArrayAsync(cancellationToken)
-            .ConfigureAwait(false);
-
-        foreach (var goal in goals)
-        {
-            if (goal.Status != GoalStatus.Complete)
-            {
-                return;
-            }
-        }
-
-        var loop = await context.Loops.FirstAsync(existing => existing.Id == loopId, cancellationToken).ConfigureAwait(false);
-        if (loop.Status == LoopStatus.Complete)
+        if (await context.Goals.AnyAsync(
+            goal => goal.LoopId == loop.Id && goal.Status != GoalStatus.Complete && goal.Status != GoalStatus.Skipped,
+            cancellationToken).ConfigureAwait(false))
         {
             return;
         }
@@ -416,8 +397,91 @@ public sealed partial class LoopEngineer(
         loop.Status = LoopStatus.Complete;
         loop.Version++;
         _ = await context.LoopEvents.AddAsync(
-            new LoopEvent { LoopId = loopId, Type = LoopEventType.LoopCompleted, Detail = "All goals completed." },
+            new LoopEvent { LoopId = loop.Id, Type = LoopEventType.LoopCompleted, Detail = "All required goals completed." },
             cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>Releases the slots of active goals whose loop can no longer dispatch work.</summary>
+    /// <param name="context">The current persistence transaction.</param>
+    /// <param name="loopId">The containing loop identifier.</param>
+    /// <param name="status">The status for interrupted goals.</param>
+    /// <param name="cancellationToken">A token that cancels the operation.</param>
+    /// <returns>A task representing the interruption of active goals.</returns>
+    private static async Task InterruptActiveGoalsAsync(RALEContext context, Guid loopId, GoalStatus status, CancellationToken cancellationToken)
+    {
+        var activeGoals = await context.Goals.Where(goal => goal.LoopId == loopId && goal.Status == GoalStatus.InProgress)
+            .ToArrayAsync(cancellationToken).ConfigureAwait(false);
+        foreach (var goal in activeGoals)
+        {
+            if (goal.Status != GoalStatus.InProgress)
+            {
+                continue;
+            }
+
+            await GoalDispatch.ReleaseAsync(context, goal, cancellationToken).ConfigureAwait(false);
+            goal.Status = status;
+            goal.Version++;
+        }
+    }
+
+    /// <summary>Persists an owned result, or returns the previously recorded result.</summary>
+    /// <param name="result">The output to persist.</param>
+    /// <param name="executionId">The dispatched execution identifier.</param>
+    /// <param name="cancellationToken">A token that cancels the operation.</param>
+    /// <returns>The stored result.</returns>
+    private async Task<GoalResult> PersistResultAsync(GoalResult result, Guid? executionId, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(result);
+        if (result.GoalId == Guid.Empty)
+        {
+            throw new ArgumentException("Goal result must include a goal id.", nameof(result));
+        }
+
+        await using var context = await contextFactory.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
+        await using var transaction = await context.Database.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+        var goal = await context.Goals
+            .Include(existing => existing.Loop)
+            .FirstOrDefaultAsync(existing => existing.Id == result.GoalId, cancellationToken)
+            .ConfigureAwait(false)
+            ?? throw new InvalidOperationException($"Goal '{result.GoalId}' was not found.");
+
+        if (!GoalDispatch.OwnsExecution(goal, executionId))
+        {
+            throw new InvalidOperationException("The result does not belong to the current goal execution.");
+        }
+
+        if (goal.Status == GoalStatus.Complete)
+        {
+            return await context.GoalResults.AsNoTracking()
+                .FirstAsync(existing => existing.GoalId == goal.Id, cancellationToken).ConfigureAwait(false);
+        }
+
+        if (goal.Status != GoalStatus.InProgress || goal.Loop.Status != LoopStatus.Running)
+        {
+            throw new InvalidOperationException("A result can only be recorded for an active goal in a running loop.");
+        }
+
+        result.Id = result.Id == Guid.Empty ? Guid.NewGuid() : result.Id;
+        result.CompletedAt = result.CompletedAt == default ? timeProvider.GetUtcNow() : result.CompletedAt;
+        result.Metadata = string.IsNullOrWhiteSpace(result.Metadata) ? "{}" : result.Metadata;
+
+        _ = await context.GoalResults.AddAsync(result, cancellationToken).ConfigureAwait(false);
+        await GoalDispatch.ReleaseAsync(context, goal, cancellationToken).ConfigureAwait(false);
+        goal.Status = GoalStatus.Complete;
+        goal.CompletedAt = result.CompletedAt;
+        goal.Version++;
+
+        _ = await context.LoopEvents.AddAsync(
+            new LoopEvent { LoopId = goal.LoopId, GoalId = goal.Id, Type = LoopEventType.GoalCompleted, Detail = $"Goal {goal.Sequence} completed." },
+            cancellationToken).ConfigureAwait(false);
+
+        await context.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+        await ReduceLoopStatusAsync(context, goal.Loop, cancellationToken).ConfigureAwait(false);
+        await context.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+
+        await EmitReadyGoalsAsync(goal.LoopId, cancellationToken).ConfigureAwait(false);
+        return result;
     }
 
     /// <summary>Publishes all currently executable goals for a loop.</summary>
@@ -426,7 +490,11 @@ public sealed partial class LoopEngineer(
     /// <returns>A task representing the publish operation.</returns>
     private async Task EmitReadyGoalsAsync(Guid loopId, CancellationToken cancellationToken)
     {
-        var stream = GetStream(loopId);
+        if (!_goalStreams.TryGetValue(loopId, out var stream))
+        {
+            return;
+        }
+
         foreach (var goal in await ListReadyGoalsAsync(loopId, cancellationToken).ConfigureAwait(false))
         {
             stream.OnNext(goal);
@@ -460,7 +528,7 @@ public sealed partial class LoopEngineer(
         var readyGoals = new List<Goal>();
         foreach (var goal in loop.Goals)
         {
-            if (goal.Status == GoalStatus.Pending && DependenciesComplete(goal, statusById))
+            if (goal.AssignedAgentId is null && GoalDispatch.IsEligible(goal) && DependenciesComplete(goal, statusById))
             {
                 readyGoals.Add(goal);
             }

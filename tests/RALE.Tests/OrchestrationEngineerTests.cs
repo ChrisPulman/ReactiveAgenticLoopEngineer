@@ -243,6 +243,20 @@ public sealed class OrchestrationEngineerTests
         await Assert.That(replacements.Count > DefaultConcurrentGoalLimit).IsTrue();
         await Assert.That(AllPromptsFit(replacements, ResplitPromptCapacity)).IsTrue();
         await Assert.That(originalReloaded.Status).IsEqualTo(GoalStatus.Skipped);
+
+        var lifecycle = new LoopEngineer(harness.ContextFactory, TimeProvider.System, NullLogger<LoopEngineer>.Instance);
+        foreach (var replacement in replacements)
+        {
+            var assignment = await harness.Orchestrator.AssignNextGoalAsync(loop.Id, agent.Id)
+                ?? throw new InvalidOperationException("Missing replacement assignment.");
+            await Assert.That(assignment.Id).IsEqualTo(replacement.Id);
+            _ = await lifecycle.CompleteGoalAsync(assignment.Id, "completed replacement", null, assignment.ExecutionId);
+        }
+
+        var completed = await lifecycle.GetLoopAsync(loop.Id);
+        await Assert.That(completed?.Status).IsEqualTo(LoopStatus.Complete);
+        var agents = await harness.Orchestrator.ListAgentsAsync();
+        await Assert.That(agents[0].CurrentLoad).IsEqualTo(0);
     }
 
     /// <summary>Creates a reusable agent card for orchestration tests.</summary>

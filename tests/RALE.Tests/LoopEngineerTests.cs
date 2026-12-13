@@ -124,6 +124,31 @@ public sealed class LoopEngineerTests
         await Assert.That(resumed!.Status).IsEqualTo(GoalStatus.Pending);
     }
 
+    /// <summary>Verifies that a resumed attempt recovers its checkpoint and rejects stale results.</summary>
+    /// <returns>A task that represents the asynchronous test operation.</returns>
+    [Test]
+    public async Task Resumed_loop_fences_stale_completion_and_preserves_checkpoint()
+    {
+        await using var harness = await RaleHarness.CreateAsync();
+        var loop = await harness.Engineer.CreateLoop(SingleGoalPrompt, StandardTokenLimit);
+        var attempt = await harness.Engineer.ClaimNextGoalAsync(loop.Id) ?? throw new InvalidOperationException("Missing attempt.");
+        const string drawer = "drawer_rale_checkpoint";
+        _ = await harness.Engineer.CheckpointGoalAsync(attempt.Id, attempt.ExecutionId, drawer, CancellationToken.None);
+        _ = await harness.Engineer.PauseLoopAsync(loop.Id, CancellationToken.None);
+        await Assert.That(await harness.Engineer.ClaimNextGoalAsync(loop.Id)).IsNull();
+
+        _ = await harness.Engineer.ResumeLoopAsync(loop.Id, CancellationToken.None);
+        var resumed = await harness.Engineer.ClaimNextGoalAsync(loop.Id) ?? throw new InvalidOperationException("Missing resumed attempt.");
+        await Assert.That(resumed.ExecutionId).IsNotNull();
+        await Assert.That(resumed.CheckpointReference).IsEqualTo(drawer);
+        await Assert.That(async () => await harness.Engineer.CompleteGoalAsync(attempt.Id, "stale", null, attempt.ExecutionId)).Throws<InvalidOperationException>();
+
+        var result = await harness.Engineer.CompleteGoalAsync(resumed.Id, "verified", null, resumed.ExecutionId);
+        var duplicate = await harness.Engineer.CompleteGoalAsync(resumed.Id, "replayed", null, resumed.ExecutionId);
+        await Assert.That(duplicate.Id).IsEqualTo(result.Id);
+        await Assert.That(duplicate.Output).IsEqualTo(result.Output);
+    }
+
     /// <summary>Determines whether every prompt is within the supplied token limit.</summary>
     /// <param name="goals">The goals whose prompts are evaluated.</param>
     /// <param name="tokenLimit">The maximum permitted prompt length.</param>

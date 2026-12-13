@@ -7,6 +7,9 @@ namespace RALE.Server.Services;
 /// <summary>Describes the input required to create a persisted master plan.</summary>
 public sealed record MasterPlanRequest
 {
+    /// <summary>Gets optional semantic work sections; an empty list uses the legacy objective decomposition.</summary>
+    public IReadOnlyList<MasterPlanSection> Sections { get; init; } = [];
+
     /// <summary>Gets the objective to achieve.</summary>
     public required string PrimaryObjective { get; init; }
 

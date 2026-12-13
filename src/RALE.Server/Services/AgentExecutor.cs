@@ -21,24 +21,24 @@ public sealed partial class AgentExecutor(
     {
         ArgumentNullException.ThrowIfNull(goal);
 
-        if (!await loopEngineer.TryClaimGoalAsync(goal.Id, cancellationToken).ConfigureAwait(false))
+        if (await loopEngineer.ClaimGoalAsync(goal.Id, cancellationToken).ConfigureAwait(false) is not { } claimed)
         {
             GoalNotClaimed(logger, goal.Id);
             return null;
         }
 
+        AgentExecutionResult execution;
         try
         {
-            var execution = await toolClient.ExecuteAsync(goal, cancellationToken).ConfigureAwait(false);
-            return await loopEngineer
-                .CompleteGoalAsync(goal.Id, execution.Output, execution.Metadata, cancellationToken)
-                .ConfigureAwait(false);
+            execution = await toolClient.ExecuteAsync(claimed, cancellationToken).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
-            _ = await loopEngineer.FailGoalAsync(goal.Id, ex.Message, cancellationToken).ConfigureAwait(false);
+            _ = await loopEngineer.FailGoalAsync(goal.Id, ex.Message, claimed.ExecutionId, cancellationToken.IsCancellationRequested, CancellationToken.None).ConfigureAwait(false);
             throw;
         }
+
+        return await loopEngineer.CompleteGoalAsync(goal.Id, execution.Output, execution.Metadata, claimed.ExecutionId, cancellationToken).ConfigureAwait(false);
     }
 
     [LoggerMessage(EventId = 1, Level = LogLevel.Debug, Message = "Goal {GoalId} was not claimed; another executor may already own it.")]

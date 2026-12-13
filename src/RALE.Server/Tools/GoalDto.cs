@@ -28,6 +28,8 @@ namespace RALE.Server.Tools;
 /// <param name="StartedAt">When execution began.</param>
 /// <param name="CompletedAt">When execution completed.</param>
 /// <param name="LastHeartbeatAt">When the executor last reported progress.</param>
+/// <param name="ExecutionId">The active or most recent execution attempt identifier.</param>
+/// <param name="CheckpointReference">A durable memory reference for resuming the goal.</param>
 public sealed record GoalDto(
     Guid Id,
     Guid LoopId,
@@ -51,4 +53,6 @@ public sealed record GoalDto(
     string Status,
     DateTimeOffset? StartedAt,
     DateTimeOffset? CompletedAt,
-    DateTimeOffset? LastHeartbeatAt);
+    DateTimeOffset? LastHeartbeatAt,
+    Guid? ExecutionId = null,
+    string? CheckpointReference = null);
