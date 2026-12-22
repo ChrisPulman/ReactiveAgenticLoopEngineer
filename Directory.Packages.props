@@ -25,6 +25,6 @@
     <PackageVersion Include="StyleSharp.Analyzers" Version="$(RoslynAnalyserVersion)" />
     <PackageVersion Include="System.Security.Cryptography.Pkcs" Version="$(BclVersion)" />
     <PackageVersion Include="System.Security.Cryptography.Xml" Version="$(BclVersion)" />
-    <PackageVersion Include="TUnit" Version="1.92.1" />
+    <PackageVersion Include="TUnit" Version="1.95.10" />
   </ItemGroup>
 </Project>
